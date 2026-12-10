@@ -96,7 +96,13 @@ def _handle_client(client: socket.socket, addr: tuple, host_key, banner: str, se
     from decoy.shell import VirtualLinuxShell
 
     class DecoyServerInterface(paramiko.ServerInterface):
+        def __init__(self) -> None:
+            self.username = "root"
+            self.exec_command = None
+            self.request_event = threading.Event()
+
         def check_auth_password(self, username: str, password: str) -> int:
+            self.username = username
             record_auth_attempt(session_id=session_id, username=username, password=password, source_ip=addr[0], auth_method="password", success=True)
             return paramiko.AUTH_SUCCESSFUL
 
@@ -107,30 +113,60 @@ def _handle_client(client: socket.socket, addr: tuple, host_key, banner: str, se
             return True
 
         def check_channel_shell_request(self, channel) -> bool:
+            self.request_event.set()
+            return True
+
+        def check_channel_exec_request(self, channel, command: bytes) -> bool:
+            self.exec_command = command.decode("utf-8", errors="ignore").strip()
+            self.request_event.set()
             return True
 
     transport = paramiko.Transport(client)
     transport.local_version = banner
     transport.add_server_key(host_key)
     server = DecoyServerInterface()
-    shell_env = VirtualLinuxShell()
+    chan = None
 
     try:
         transport.start_server(server=server)
         chan = transport.accept(20)
         if chan is None:
             return
+        server.request_event.wait(timeout=5.0)
+        shell_user = server.username if server.username in ("root", "deploy") else "root"
+        shell_env = VirtualLinuxShell(user=shell_user)
+
+        if server.exec_command is not None:
+            if server.exec_command:
+                output = shell_env.execute(server.exec_command, session_id=session_id)
+                record_command(session_id=session_id, command_text=server.exec_command, output_text=output)
+                if output:
+                    formatted_output = output.replace("\r\n", "\n").replace("\n", "\r\n")
+                    chan.send((formatted_output + "\r\n").encode("utf-8"))
+            chan.send_exit_status(0)
+            return
+
         chan.send(f"\r\nWelcome to Ubuntu 22.04.4 LTS ({banner})\r\n\r\n".encode("utf-8"))
-        buf = ""
         while True:
             chan.send(shell_env.prompt().encode("utf-8"))
-            line_chars = []
+            line_chars: List[str] = []
+            buf = ""
+            eof = False
             while True:
                 data = chan.recv(1024)
                 if not data:
                     return
                 text = data.decode("utf-8", errors="ignore")
                 for ch in text:
+                    if ch == "\x03":
+                        chan.send(b"^C\r\n")
+                        line_chars.clear()
+                        buf = ""
+                        break
+                    if ch == "\x04" and not line_chars:
+                        chan.send(b"logout\r\n")
+                        eof = True
+                        break
                     if ch in ("\r", "\n"):
                         chan.send(b"\r\n")
                         buf = "".join(line_chars).strip()
@@ -146,16 +182,25 @@ def _handle_client(client: socket.socket, addr: tuple, host_key, banner: str, se
                     continue
                 break
 
+            if eof:
+                break
             if buf in ("exit", "logout"):
                 chan.send(b"logout\r\n")
                 break
             if buf:
                 output = shell_env.execute(buf, session_id=session_id)
                 record_command(session_id=session_id, command_text=buf, output_text=output)
-                chan.send((output + "\r\n").encode("utf-8"))
+                if output:
+                    formatted_output = output.replace("\r\n", "\n").replace("\n", "\r\n")
+                    chan.send((formatted_output + "\r\n").encode("utf-8"))
     except Exception as exc:
         print(f"[Session {session_id}] Client error from {addr}: {exc}")
     finally:
+        if chan is not None:
+            try:
+                chan.close()
+            except Exception:
+                pass
         try:
             transport.close()
         except Exception:
