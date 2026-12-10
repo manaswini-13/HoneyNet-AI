@@ -1,0 +1,28 @@
+﻿services:
+  honeynet-decoy:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+    ports:
+      - "2222:2222"
+    volumes:
+      - ../honeynet.db:/app/honeynet.db
+    networks:
+      - honeynet_isolated
+
+  honeynet-dashboard:
+    build:
+      context: ..
+      dockerfile: deployment/Dockerfile
+    command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    ports:
+      - "8501:8501"
+    volumes:
+      - ../honeynet.db:/app/honeynet.db
+    networks:
+      - honeynet_isolated
+
+networks:
+  honeynet_isolated:
+    driver: bridge
+    internal: false
